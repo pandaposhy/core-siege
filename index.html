@@ -869,29 +869,48 @@ const onWaterPx = (x,y) => { const c = tileAtPx(x,y); return c === T_WATER || (c
 const coreRing = (gx,gy) => gx>=8 && gx<=12 && gy>=8 && gy<=12;
 const hash = (a,b) => { let h = (a*374761393 + b*668265263) ^ 0x5bd1e995; h = Math.imul(h ^ (h>>>13), 1274126177); return ((h ^ (h>>>16))>>>0)/4294967296; };
 
-function buildFlow() {
-  const N = COLS*ROWS, dist = new Float64Array(N).fill(Infinity), done = new Uint8Array(N);
-  for (let gy=0;gy<ROWS;gy++) for (let gx=0;gx<COLS;gx++) if (isCoreTile(gx,gy)) dist[gy*COLS+gx] = 0;
-  const nb = (gx,gy) => { const out = [];
-    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
-      if (!dx && !dy) continue; const x = gx+dx, y = gy+dy;
-      if (!inB(x,y) || isBlocked(x,y)) continue;
-      if (dx && dy && (isBlocked(gx+dx,gy) || isBlocked(gx,gy+dy))) continue;
-      out.push([x,y,dx&&dy?Math.SQRT2:1]);
-    } return out; };
-  for (let k=0;k<N;k++) {
-    let u = -1, best = Infinity;
-    for (let i=0;i<N;i++) if (!done[i] && dist[i] < best) { best = dist[i]; u = i; }
-    if (u < 0) break; done[u] = 1;
-    for (const [x,y,c] of nb(u%COLS, Math.floor(u/COLS))) { const v = y*COLS+x; if (dist[u]+c < dist[v]) dist[v] = dist[u]+c; }
+// Flow field: Dijkstra outward from the core with a binary heap. Buffers are reused between builds.
+const FLOW_N = COLS*ROWS, flowDist = new Float64Array(FLOW_N), flowDone = new Uint8Array(FLOW_N);
+const flowHeapD = [], flowHeapI = []; // heap of (distance, tile) pairs
+function flowPush(d, i) {
+  let k = flowHeapD.length; flowHeapD.push(d); flowHeapI.push(i);
+  while (k > 0) { const p = (k-1) >> 1; if (flowHeapD[p] <= d) break; flowHeapD[k] = flowHeapD[p]; flowHeapI[k] = flowHeapI[p]; k = p; }
+  flowHeapD[k] = d; flowHeapI[k] = i;
+}
+function flowPop() {
+  const top = flowHeapI[0], d = flowHeapD.pop(), i = flowHeapI.pop(), n = flowHeapD.length;
+  if (n) {
+    let k = 0;
+    for (;;) { let c = 2*k+1; if (c >= n) break; if (c+1 < n && flowHeapD[c+1] < flowHeapD[c]) c++; if (flowHeapD[c] >= d) break; flowHeapD[k] = flowHeapD[c]; flowHeapI[k] = flowHeapI[c]; k = c; }
+    flowHeapD[k] = d; flowHeapI[k] = i;
   }
-  NEXT = new Int16Array(N).fill(-1);
-  for (let i=0;i<N;i++) {
-    const gx = i%COLS, gy = Math.floor(i/COLS);
+  return top;
+}
+// Ground units can go from a tile to a neighbour if it is open and they do not cut a blocked corner
+const flowOpen = (gx,gy,dx,dy) => inB(gx+dx,gy+dy) && !isBlocked(gx+dx,gy+dy) && !(dx && dy && (isBlocked(gx+dx,gy) || isBlocked(gx,gy+dy)));
+function buildFlow() {
+  const dist = flowDist, done = flowDone;
+  dist.fill(Infinity); done.fill(0); flowHeapD.length = flowHeapI.length = 0;
+  for (let gy=0;gy<ROWS;gy++) for (let gx=0;gx<COLS;gx++) if (isCoreTile(gx,gy)) { dist[gy*COLS+gx] = 0; flowPush(0, gy*COLS+gx); }
+  while (flowHeapD.length) {
+    const u = flowPop(); if (done[u]) continue; done[u] = 1;
+    const gx = u%COLS, gy = (u/COLS)|0, du = dist[u];
+    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+      if ((!dx && !dy) || !flowOpen(gx,gy,dx,dy)) continue;
+      const v = u + dy*COLS + dx, d = du + (dx && dy ? Math.SQRT2 : 1);
+      if (d < dist[v]) { dist[v] = d; flowPush(d, v); }
+    }
+  }
+  NEXT.fill(-1);
+  for (let i=0;i<FLOW_N;i++) {
+    const gx = i%COLS, gy = (i/COLS)|0;
     if (isBlocked(gx,gy)) continue;
     if (!isFinite(dist[i])) return false;
     let bv = dist[i], bi = -1;
-    for (const [x,y,c] of nb(gx,gy)) { const v = y*COLS+x, d = dist[v] + c*.001; if (d < bv) { bv = d; bi = v; } }
+    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+      if ((!dx && !dy) || !flowOpen(gx,gy,dx,dy)) continue;
+      const v = i + dy*COLS + dx, d = dist[v] + (dx && dy ? Math.SQRT2 : 1)*.001; if (d < bv) { bv = d; bi = v; }
+    }
     NEXT[i] = bi;
   }
   FLOWV++;
@@ -993,14 +1012,17 @@ function clearLine(x1,y1,x2,y2,r) {
   for (let i=0;i<=n;i++) { const x = x1+dx*i/n, y = y1+dy*i/n; if (blockedPx(x,y) || blockedPx(x+px,y+py) || blockedPx(x-px,y-py)) return false; }
   return true;
 }
+// Where a ground unit heads next. The answer is left in goalX / goalY.
+let goalX = 0, goalY = 0;
 function groundGoal(e, dt) {
   e.losT -= dt;
   if (e.losT <= 0 || e.flowV !== FLOWV) { e.losT = .2; e.flowV = FLOWV; e.los = clearLine(e.x,e.y,e.tx,e.ty,e.r); }
-  if (e.los) return [e.tx, e.ty];
+  goalX = e.tx; goalY = e.ty;
+  if (e.los) return;
   const gx = Math.max(0, Math.min(COLS-1, Math.floor(e.x/TILE))), gy = Math.max(0, Math.min(ROWS-1, Math.floor(e.y/TILE)));
   const n = NEXT[gy*COLS+gx];
-  if (n < 0) return [e.tx, e.ty];
-  return [(n%COLS+.5)*TILE, (Math.floor(n/COLS)+.5)*TILE];
+  if (n < 0) return;
+  goalX = (n%COLS+.5)*TILE; goalY = (Math.floor(n/COLS)+.5)*TILE;
 }
 
 const rootR = () => (4 + tal('roots')) * TILE, beamW = () => beamWFor(tal('l_lens'));
@@ -1059,7 +1081,18 @@ const SPEC = {}; for (const k in SPECS) SPECS[k].forEach(sp => SPEC[sp.id] = sp)
 const MK_MAX = 3;
 const specCost = t => Math.round(baseCost(t.type) * discFor(t.type) * 6);
 const mkCost = t => Math.round(baseCost(t.type) * discFor(t.type) * 4 * Math.pow(2, t.mk||0));
+// Stats only depend on the structure's own rank, this run's talents (fixed during a run) and three global
+// states, so the last result is kept on the structure. Treat the returned object as read-only.
 function tStats(t, lvl) {
+  if (lvl) return calcStats(t, lvl);
+  const mode = S ? (S.ocT > 0 ? 1 : 0) | (solarOn() ? 2 : 0) | (S.night && S.active ? 4 : 0) : 8;
+  const c = t.stc;
+  if (c && c.run === S && c.mode === mode && c.level === t.level && c.spec === t.spec && c.mk === t.mk) return c.st;
+  const st = calcStats(t);
+  t.stc = { run:S, mode, level:t.level, spec:t.spec, mk:t.mk, st };
+  return st;
+}
+function calcStats(t, lvl) {
   const d = TOWERS[t.type], L = (lvl || t.level) - 1, sp = t.spec ? SPEC[t.spec] : {}, mkM = 1 + .25*(t.mk||0);
   return {
     dmg: (d.dmg||0) * Math.pow(1.4, L) * M.dmg() * (t.lakeAdj ? 1 + .12*tal('hazmat') : 1) * (t.type==='mine' ? 1 + .25*tal('charges') : 1) * (sp.dmg||1) * mkM,
@@ -1186,8 +1219,8 @@ function wallUpHtml() {
 const wallUpOpen = () => S.build === 'wall' || !!(S.sel && S.sel.type === 'wall' && !S.sel.dead);
 function renderWallUp() {
   const el = $('wallUp'); if (!el) return;
-  el.hidden = !wallUpOpen(); if (el.hidden) { el.innerHTML = ''; return; }
-  el.innerHTML = wallUpHtml();
+  el.hidden = !wallUpOpen(); if (el.hidden) { clearHtml(el); return; }
+  patchHtml(el, S.wall.level + '|' + S.wall.spec + '|' + S.wall.mk, wallUpHtml());
   el.querySelectorAll('[data-wu]').forEach(b => b.onclick = () => upgradeWalls(b.dataset.wu, b.dataset.id));
 }
 
@@ -1347,7 +1380,7 @@ function hurtEnemy(e, dmg, pierce) {
     S.kills++; MM().kills++; S.killsTP++;
     if (S.killsTP >= 50) { S.killsTP -= 50; addTP(1); }
     S.fx.push({ kind:'pop', x:e.x, y:e.y, r:e.r, t:0, life:.35, color:e.color });
-    csfx(e.boss ? 'bossDown' : e.r >= 11 ? 'popBig' : 'pop');
+    csfx(e.boss ? 'bossDown' : e.r >= 11 ? 'popBig' : 'pop', e.x);
     if (e.plague && e.poisonT > 0) for (const o of S.enemies) if (!o.dead && o !== e && o.dom === 'ground' && dist(o.x,o.y,e.x,e.y) < TILE*1.5) { o.poisonT = 3; o.poisonDps = e.poisonDps; o.plague = true; o.poisonSrc = e.poisonSrc; }
     if (e.boss) { const bt = tal('cap_bounty') ? 6 : 3; addTP(bt); toast(`${ENEMIES[e.k].name} destroyed · +${(bt*M.tp()).toFixed(1)} talent points`); }
     dirty = true;
@@ -1433,14 +1466,40 @@ function endRun(retreat, won) {
 
 // ================= Simulation =================
 const dist = (a,b,c,d) => Math.hypot(a-c, b-d);
+// Range checks, same answers as dist() <= r and dist() < r. Math.hypot is slow, so it only runs for the
+// rare pair that is too close to the limit for squared distances to settle.
+const within = (a,b,c,d,r) => { const x = a-c, y = b-d, q = x*x + y*y, k = r*r; return q < k*(1-1e-12) || (q <= k*(1+1e-12) && Math.hypot(x,y) <= r); };
+const closer = (a,b,c,d,r) => { const x = a-c, y = b-d, q = x*x + y*y, k = r*r; return q < k*(1-1e-12) || (q <= k*(1+1e-12) && Math.hypot(x,y) < r); };
+// Remove finished items in place instead of building a new array every step
+function sweep(arr, gone) {
+  let n = 0; const len = arr.length;
+  for (let i=0;i<len;i++) { const v = arr[i]; if (!gone(v)) { if (n !== i) arr[n] = v; n++; } }
+  if (n !== len) arr.length = n;
+}
+const isDead = e => e.dead, isDone = s => s.done, isGone = r => r.gone, isSpent = f => !(f.t > 0), fxOver = f => !(f.t < f.life);
+// Living enemies by domain, in S.enemies order; refilled before the towers act
+const GROUND = [], AIR = [];
+function splitEnemies() { GROUND.length = AIR.length = 0; for (const e of S.enemies) if (!e.dead) (e.dom === 'air' ? AIR : GROUND).push(e); }
+// Which structure stands on each tile (index + 1 in S.structs); refilled before the enemies move
+const OCC = new Uint16Array(COLS*ROWS);
+function mapStructs() { OCC.fill(0); const a = S.structs; for (let i=0;i<a.length;i++) OCC[a[i].gy*COLS + a[i].gx] = i+1; }
+// First structure (in build order) within reach of a point. Reach stays under 32 px, so the 3x3 tiles around it cover it.
+function structNear(x, y, reach) {
+  const gx = Math.floor(x/TILE), gy = Math.floor(y/TILE); let best = 0;
+  for (let ty=Math.max(0,gy-1); ty<=gy+1 && ty<ROWS; ty++) for (let tx=Math.max(0,gx-1); tx<=gx+1 && tx<COLS; tx++) {
+    const i = OCC[ty*COLS+tx]; if (!i || (best && i > best)) continue;
+    const s = S.structs[i-1]; if (!s.dead && closer(x,y,s.x,s.y,reach)) best = i;
+  }
+  return best ? S.structs[best-1] : null;
+}
 function towerTarget(t, st) {
-  const dom = TOWERS[t.type].dom; let best = null, bd = 1e9;
-  for (const e of S.enemies) {
-    if (e.dead || (dom !== 'both' && e.dom !== dom)) continue;
-    const d = dist(t.x,t.y,e.x,e.y);
-    if (d > st.range || d < st.min) continue;
-    const dc = dist(e.x,e.y,RC.x,RC.y);
-    if (dc < bd) { bd = dc; best = e; }
+  const list = TOWERS[t.type].dom === 'air' ? AIR : GROUND; let best = null, bd = 1e9, bq = 1e18;
+  for (let i=0;i<list.length;i++) {
+    const e = list[i];
+    if (e.dead || !within(t.x,t.y,e.x,e.y,st.range) || (st.min > 0 && closer(t.x,t.y,e.x,e.y,st.min))) continue;
+    const dx = e.x-RC.x, dy = e.y-RC.y, q = dx*dx + dy*dy; if (q > bq*(1+1e-12)) continue;
+    const dc = Math.hypot(dx,dy);
+    if (dc < bd) { bd = dc; bq = q; best = e; }
   }
   return best;
 }
@@ -1457,7 +1516,7 @@ function mapStep(dt) {
     const reach = beamR(), bw = beamW(), burn = burnDps(S.R.burn);
     for (const e of S.enemies) {
       if (e.lit > 0) e.lit -= dt;
-      if (e.dead || dist(e.x,e.y,RC.x,RC.y) > reach) continue;
+      if (e.dead || !within(e.x,e.y,RC.x,RC.y,reach)) continue;
       const P = tal('cap_quad') ? Math.PI/2 : Math.PI; let da = Math.atan2(e.y-RC.y, e.x-RC.x) - S.beamA; da = ((da % P) + P) % P;
       if (da >= bw && da <= P - bw) continue;
       if (e.dom === 'air') e.lit = .6;
@@ -1471,14 +1530,14 @@ function mapStep(dt) {
       r.x += r.vx*dt; r.y += r.vy*dt;
       const mine = () => { if (tal('mining')) { S.scrap += 3*tal('mining'); S.scrapTotal += 3*tal('mining'); } };
       // Enemies in the way get flattened, but the rock keeps going
-      for (const e of S.enemies) if (!e.dead && !r.hit.has(e) && dist(e.x,e.y,r.x,r.y) < r.r + e.r) { r.hit.add(e); hurtEnemy(e, r.dmg*1.5); }
+      for (const e of S.enemies) if (!e.dead && closer(e.x,e.y,r.x,r.y,r.r + e.r) && !r.hit.has(e)) { r.hit.add(e); hurtEnemy(e, r.dmg*1.5); }
       // The first structure or the station it hits stops it
-      const struck = S.structs.find(s => !s.dead && dist(s.x,s.y,r.x,r.y) < r.r + 13);
-      if (struck) { hurtStruct(struck, r.dmg * (1 - .2*tal('deflect'))); S.fx.push({ kind:'boom', x:r.x, y:r.y, r:r.r+14, t:0, life:.4, color:'#ffb35c' }); csfx('asteroid'); r.gone = true; mine(); continue; }
-      if (dist(r.x,r.y,RC.x,RC.y) < r.r + RC.r) { hurtCore(r.dmg*.35 * (1 - .2*tal('deflect'))); S.fx.push({ kind:'boom', x:r.x, y:r.y, r:r.r+14, t:0, life:.4, color:'#ffb35c' }); csfx('asteroid'); r.gone = true; mine(); continue; }
+      const struck = S.structs.find(s => !s.dead && closer(s.x,s.y,r.x,r.y,r.r + 13));
+      if (struck) { hurtStruct(struck, r.dmg * (1 - .2*tal('deflect'))); S.fx.push({ kind:'boom', x:r.x, y:r.y, r:r.r+14, t:0, life:.4, color:'#ffb35c' }); csfx('asteroid', r.x); r.gone = true; mine(); continue; }
+      if (dist(r.x,r.y,RC.x,RC.y) < r.r + RC.r) { hurtCore(r.dmg*.35 * (1 - .2*tal('deflect'))); S.fx.push({ kind:'boom', x:r.x, y:r.y, r:r.r+14, t:0, life:.4, color:'#ffb35c' }); csfx('asteroid', r.x); r.gone = true; mine(); continue; }
       if (r.x < -80 || r.x > W+80 || r.y < -80 || r.y > H+80) { r.gone = true; mine(); }
     }
-    S.rocks = S.rocks.filter(r => !r.gone);
+    sweep(S.rocks, isGone);
     if (S.flare) { const f = S.flare; f.t -= dt;
       if (f.t <= 0) { if (f.phase === 'wait') { f.phase = 'warn'; f.t = 3; toast('Solar flare in 3 seconds'); } else if (f.phase === 'warn') { f.phase = 'on'; f.t = 8 - 2*tal('hardened'); if (!tal('cap_solar')) S.shield = 0; } else S.flare = null; } }
   }
@@ -1489,7 +1548,8 @@ function mapStep(dt) {
       for (const e of S.enemies) { if (e.dead || e.dom !== 'ground') continue; const gx = Math.floor(e.x/TILE), gy = Math.floor(e.y/TILE); let near = false;
         for (let dy=-1; dy<=1 && !near; dy++) for (let dx=-1; dx<=1; dx++) if (tAt(gx+dx, gy+dy) === T_TREE) { near = true; break; }
         if (near) hurtEnemy(e, td); } }
-    for (const s of S.structs) if (!(s.hurtT > 0) && dist(s.x,s.y,RC.x,RC.y) <= rootR()) { const mh = tStats(s).maxHp; s.hp = Math.min(mh, s.hp + mh*(.01 + .005*tal('roots'))*dt); }
+    const ring = rootR(), heal = .01 + .005*tal('roots');
+    for (const s of S.structs) if (!(s.hurtT > 0) && within(s.x,s.y,RC.x,RC.y,ring)) { const mh = tStats(s).maxHp; s.hp = Math.min(mh, s.hp + mh*heal*dt); }
   }
 }
 
@@ -1510,16 +1570,16 @@ function step(dt) {
   if (S.lastT > 0) S.lastT -= dt;
   if (S.emCd > 0) S.emCd -= dt;
   // Napalm fires
-  for (const f of S.fires) { f.t -= dt; dmgSrc = f.src || null; for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && dist(e.x,e.y,f.x,f.y) <= f.r) hurtEnemy(e, f.dps*dt, true); }
-  dmgSrc = null; S.fires = S.fires.filter(f => f.t > 0);
+  for (const f of S.fires) { f.t -= dt; dmgSrc = f.src || null; for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && within(e.x,e.y,f.x,f.y,f.r)) hurtEnemy(e, f.dps*dt, true); }
+  dmgSrc = null; sweep(S.fires, isSpent);
   // Sludge puddles: poison and slow ground enemies walking through (no extra stacking)
   for (const q of S.pools) { q.t -= dt;
-    for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && dist(e.x,e.y,q.x,q.y) <= q.r + e.r*.5) {
+    for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && within(e.x,e.y,q.x,q.y,q.r + e.r*.5)) {
       if (!(e.poisonT > 0) || e.poisonDps < q.per) { e.poisonDps = Math.max(e.poisonT > 0 ? e.poisonDps : 0, q.per); e.poisonSrc = q.src; if (q.plague) e.plague = true; }
       e.poisonT = Math.max(e.poisonT || 0, 1);
       e.slow = Math.max(e.slowT > 0 ? e.slow : 0, .25); e.slowT = Math.max(e.slowT || 0, .25);
     } }
-  S.pools = S.pools.filter(q => q.t > 0);
+  sweep(S.pools, isSpent);
   if (R.drones) {
     S.hp = Math.min(maxHp(R.hull), S.hp + 2*R.drones*dt);
     for (const s of S.structs) { if (s.hurtT > 0) continue; const mh = tStats(s).maxHp; s.hp = Math.min(mh, s.hp + mh*.006*R.drones*dt); }
@@ -1530,10 +1590,11 @@ function step(dt) {
   if (S.arcT <= 0 && !flared && R.arcs > 0) {
     const n = arcCount(R.arcs), rng = 4.2*TILE;
     const tg = S.enemies.filter(e => !e.dead && dist(e.x,e.y,RC.x,RC.y) <= rng).sort((a,b) => dist(a.x,a.y,RC.x,RC.y) - dist(b.x,b.y,RC.x,RC.y)).slice(0, n);
-    if (tg.length) { S.arcT = .75; csfx('arcs'); tg.forEach(e => S.shots.push({ x:RC.x, y:RC.y, tgt:e, tx:e.x, ty:e.y, spd:460, dmg:arcDmg(R.arcs), color:WEAPON_COLOR[S.map] || COL.cyan, r:3, track:true, any:true, src:S.baseSrc })); }
+    if (tg.length) { S.arcT = .75; csfx('arcs', RC.x); tg.forEach(e => S.shots.push({ x:RC.x, y:RC.y, tgt:e, tx:e.x, ty:e.y, spd:460, dmg:arcDmg(R.arcs), color:WEAPON_COLOR[S.map] || COL.cyan, r:3, track:true, any:true, src:S.baseSrc })); }
   }
 
   // Enemies
+  mapStructs();
   for (const e of S.enemies) {
     if (e.dead) continue;
     e.flash = Math.max(0, e.flash - dt); e.wob += dt*6; if (e.slowT > 0) e.slowT -= dt;
@@ -1551,13 +1612,13 @@ function step(dt) {
     }
     if (e.target && e.target !== 'core' && e.target.dead) e.target = null;
     if (!e.target && !(e.rootT > 0)) {
-      const [gx2, gy2] = groundGoal(e, dt);
-      const dx = gx2 - e.x, dy = gy2 - e.y, d = Math.hypot(dx,dy) || 1;
+      groundGoal(e, dt);
+      const dx = goalX - e.x, dy = goalY - e.y, d = Math.hypot(dx,dy) || 1;
       const sp = e.spd * (e.slowT > 0 ? 1 - e.slow : 1) * (S.map === 'island' && onWaterPx(e.x,e.y) ? .85 : 1);
       const nx = e.x + dx/d*sp*dt, ny = e.y + dy/d*sp*dt;
-      if (dist(nx,ny,RC.x,RC.y) < RC.r + e.r) e.target = 'core';
+      if (closer(nx,ny,RC.x,RC.y,RC.r + e.r)) e.target = 'core';
       else {
-        for (const s of S.structs) if (!s.dead && dist(nx,ny,s.x,s.y) < e.r + 12) { e.target = s; break; }
+        e.target = structNear(nx, ny, e.r + 12);
         if (!e.target) {
           if (!blockedPx(nx,ny)) { e.x = nx; e.y = ny; }
           else { e.los = false; e.losT = .3; if (!blockedPx(nx,e.y)) e.x = nx; else if (!blockedPx(e.x,ny)) e.y = ny; }
@@ -1568,8 +1629,8 @@ function step(dt) {
       if (e.blast) {
         const bx = e.target === 'core' ? RC.x : e.target.x, by = e.target === 'core' ? RC.y : e.target.y;
         if (e.target === 'core') hurtCore(e.blast); else hurtStruct(e.target, e.blast);
-        for (const s of S.structs) if (s !== e.target && !s.dead && dist(s.x,s.y,e.x,e.y) < TILE*1.2) hurtStruct(s, e.blast*.5);
-        S.fx.push({ kind:'boom', x:e.x, y:e.y, r:TILE*1.2, t:0, life:.35, color:'#ffb35c' }); csfx('boomL');
+        for (const s of S.structs) if (s !== e.target && !s.dead && closer(s.x,s.y,e.x,e.y,TILE*1.2)) hurtStruct(s, e.blast*.5);
+        S.fx.push({ kind:'boom', x:e.x, y:e.y, r:TILE*1.2, t:0, life:.35, color:'#ffb35c' }); csfx('boomL', e.x);
         e.dead = true; S.kills++; MM().kills++;
       } else if (e.target === 'core') hurtCore(e.dps*dt);
       else { hurtStruct(e.target, e.dps*dt); if (e.target.spec === 'spiked') { dmgSrc = e.target; hurtEnemy(e, 12 * (1 + .25*(e.target.mk||0)) * (1 + .05*S.wave) * dt, true); dmgSrc = null; } }
@@ -1577,6 +1638,7 @@ function step(dt) {
   }
 
   // Towers
+  splitEnemies();
   for (const t of S.structs) {
     dmgSrc = t;
     t.flash = Math.max(0, (t.flash||0) - dt); if (t.hurtT > 0) t.hurtT -= dt;
@@ -1585,24 +1647,24 @@ function step(dt) {
     t.cd -= dt; if (t.cd > 0) continue;
     if (t.type === 'mine') {
       const st = tStats(t);
-      const hit = S.enemies.find(e => !e.dead && e.dom === 'ground' && dist(e.x,e.y,t.x,t.y) < st.range + e.r);
+      const hit = GROUND.find(e => !e.dead && closer(e.x,e.y,t.x,t.y,st.range + e.r));
       if (!hit) continue;
       mineBlast(t, new Set()); continue;
     }
     if (t.type === 'gravity') {
       const st = tStats(t), sp = t.spec ? SPEC[t.spec] : {};
-      const inR = S.enemies.filter(e => !e.dead && dist(e.x,e.y,t.x,t.y) <= st.range);
+      const inR = S.enemies.filter(e => !e.dead && within(e.x,e.y,t.x,t.y,st.range));
       if (!inR.length) continue;
       for (const e of inR) {
         hurtEnemy(e, st.dmg); e.slow = Math.max(e.slowT > 0 ? e.slow : 0, sp.slow || .45); e.slowT = st.cd + .3;
         if (sp.pull && !e.boss) { const d0 = dist(e.x,e.y,t.x,t.y) || 1, px = e.x + (t.x-e.x)/d0*12, py = e.y + (t.y-e.y)/d0*12; if (e.dom === 'air' || !blockedPx(px,py)) { e.x = px; e.y = py; } }
       }
-      S.fx.push({ kind:'ring', x:t.x, y:t.y, r:st.range, t:0, life:.5, color:'#c58bff' }); csfx('gravity');
+      S.fx.push({ kind:'ring', x:t.x, y:t.y, r:st.range, t:0, life:.5, color:'#c58bff' }); csfx('gravity', t.x);
       t.cd = st.cd; continue;
     }
     if (t.type === 'vine') {
       const st = tStats(t), sp = t.spec ? SPEC[t.spec] : {};
-      const tg = S.enemies.filter(e => !e.dead && e.dom === 'ground' && !(e.rootT > 0) && dist(e.x,e.y,t.x,t.y) <= st.range)
+      const tg = GROUND.filter(e => !e.dead && !(e.rootT > 0) && within(e.x,e.y,t.x,t.y,st.range))
         .sort((a,b) => dist(a.x,a.y,RC.x,RC.y) - dist(b.x,b.y,RC.x,RC.y)).slice(0, sp.multi || 1);
       if (!tg.length) continue;
       const snared = new Set();
@@ -1610,19 +1672,19 @@ function step(dt) {
         S.fx.push({ kind:'beam', pts:[[t.x,t.y],[e0.x,e0.y]], t:0, life:.35, color:'#7ddc9a', w:3, jag:true });
         S.fx.push({ kind:'ring', x:e0.x, y:e0.y, r:TILE*1.2, t:0, life:.45, color:'#7ddc9a' });
         // Root burst: every ground enemy within 1.2 tiles of the target is rooted too
-        for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && !snared.has(e) && (e === e0 || dist(e.x,e.y,e0.x,e0.y) <= TILE*1.2)) {
+        for (const e of GROUND) if (!e.dead && (e === e0 || within(e.x,e.y,e0.x,e0.y,TILE*1.2)) && !snared.has(e)) {
           snared.add(e); e.rootT = Math.max(e.rootT||0, e.boss ? .75 : 2.5); e.snared = true;
           if (sp.strangle) { e.strangle = st.dmg; e.strangleSrc = t; } else hurtEnemy(e, st.dmg);
         }
       }
-      csfx('vine');
+      csfx('vine', t.x);
       t.cd = st.cd; continue;
     }
     const st = tStats(t), tgt = towerTarget(t, st);
     if (!tgt) continue;
     t.angle = Math.atan2(tgt.y - t.y, tgt.x - t.x); t.cd = st.cd;
     const d = TOWERS[t.type], sp = t.spec ? SPEC[t.spec] : {};
-    csfx(sp.rail ? 'railgun' : t.spec === 'minigun' ? 'minigun' : t.type === 'sam' ? 'sam' : t.type);
+    csfx(sp.rail ? 'railgun' : t.spec === 'minigun' ? 'minigun' : t.type === 'sam' ? 'sam' : t.type, t.x);
     if (sp.rail) {
       const ux = Math.cos(t.angle), uy = Math.sin(t.angle), L = st.range + TILE;
       for (const e of S.enemies) { if (e.dead || e.dom !== 'ground') continue; const rx = e.x - t.x, ry = e.y - t.y, along = rx*ux + ry*uy; if (along < 0 || along > L) continue; if (Math.abs(rx*uy - ry*ux) <= e.r + 6) hurtEnemy(e, st.dmg, true); }
@@ -1635,12 +1697,12 @@ function step(dt) {
       hurtEnemy(tgt, dmg); if (sp.stun) tgt.rootT = Math.max(tgt.rootT||0, tgt.boss ? .1 : sp.stun);
       for (let i=1;i<st.chain;i++) {
         let nx = null, nd = TILE*1.9;
-        for (const e of S.enemies) if (!e.dead && e.dom==='ground' && !hit.has(e)) { const dd = dist(cur.x,cur.y,e.x,e.y); if (dd < nd) { nd = dd; nx = e; } }
+        for (const e of GROUND) if (!e.dead && closer(cur.x,cur.y,e.x,e.y,nd) && !hit.has(e)) { const dd = dist(cur.x,cur.y,e.x,e.y); if (dd < nd) { nd = dd; nx = e; } }
         if (!nx) break; hit.add(nx); dmg *= .85; hurtEnemy(nx, dmg); if (sp.stun) nx.rootT = Math.max(nx.rootT||0, nx.boss ? .1 : sp.stun); pts.push([nx.x,nx.y]); cur = nx;
       }
       S.fx.push({ kind:'beam', pts, t:0, life:.16, color:d.color, w:2, jag:true });
     } else {
-      const tgts = sp.multi ? S.enemies.filter(e => !e.dead && e.dom === d.dom && dist(t.x,t.y,e.x,e.y) <= st.range).sort((a,b) => dist(a.x,a.y,RC.x,RC.y) - dist(b.x,b.y,RC.x,RC.y)).slice(0, sp.multi) : [tgt];
+      const tgts = sp.multi ? (d.dom === 'air' ? AIR : GROUND).filter(e => !e.dead && within(t.x,t.y,e.x,e.y,st.range)).sort((a,b) => dist(a.x,a.y,RC.x,RC.y) - dist(b.x,b.y,RC.x,RC.y)).slice(0, sp.multi) : [tgt];
       for (const tg of tgts) S.shots.push({ x:t.x, y:t.y, tgt:tg, tx:tg.x, ty:tg.y, spd:d.spd, dmg:st.dmg, splash:st.splash, dom:d.dom, color:d.color, r:t.type==='mortar'?4.5:t.type==='sam'?(sp.bossMul?5:3.5):t.type==='sludge'?4:2.5, track:!!d.track, missile:t.type==='sam',
         slowAir:sp.slowAir||0, bossMul:sp.bossMul||1, napalm:!!sp.napalm, poison:!!d.poison, acid:!!sp.acid, plague:!!sp.plague, src:t });
     }
@@ -1663,29 +1725,29 @@ function step(dt) {
         hurtEnemy(e, s.dmg * (e.boss ? s.bossMul || 1 : 1));
       };
       if (s.splash) {
-        for (const e of S.enemies) if (!e.dead && e.dom === s.dom && dist(e.x,e.y,s.tx,s.ty) <= s.splash) onHit(e);
-        S.fx.push({ kind:'boom', x:s.tx, y:s.ty, r:s.splash, t:0, life:.3, color:s.color }); csfx(s.splash > TILE*1.1 ? 'boomL' : s.missile || s.dom === 'air' ? 'boomS' : 'boomS');
+        for (const e of S.enemies) if (!e.dead && e.dom === s.dom && within(e.x,e.y,s.tx,s.ty,s.splash)) onHit(e);
+        S.fx.push({ kind:'boom', x:s.tx, y:s.ty, r:s.splash, t:0, life:.3, color:s.color }); csfx(s.splash > TILE*1.1 ? 'boomL' : s.missile || s.dom === 'air' ? 'boomS' : 'boomS', s.tx);
         if (s.napalm) S.fires.push({ x:s.tx, y:s.ty, r:s.splash, t:4, dps:s.dmg*.35, src:s.src });
         if (s.poison) S.pools.push({ x:s.tx, y:s.ty, r:s.splash, t:3, life:3, per:s.dmg, src:s.src, plague:s.plague, seed:Math.random()*6 });
-      } else if (!s.tgt.dead) { onHit(s.tgt); if (s.missile) csfx('boomS'); }
+      } else if (!s.tgt.dead) { onHit(s.tgt); if (s.missile) csfx('boomS', s.tx); }
     } else { s.x += dx/d*mv; s.y += dy/d*mv; s.a = Math.atan2(dy,dx); }
   }
 
   dmgSrc = null;
-  S.shots = S.shots.filter(s => !s.done);
-  S.enemies = S.enemies.filter(e => !e.dead);
+  sweep(S.shots, isDone);
+  sweep(S.enemies, isDead);
   if (S.structs.some(s => s.dead)) { S.structs = S.structs.filter(s => !s.dead); S.needsRail = true; }
   for (const f of S.fx) f.t += dt;
-  S.fx = S.fx.filter(f => f.t < f.life);
+  sweep(S.fx, fxOver);
   if (S.active && !S.queue.length && !S.enemies.length) waveCleared();
 }
 
 function mineBlast(t, seen) {
   seen.add(t); dmgSrc = t;
   const st = tStats(t), sp = t.spec ? SPEC[t.spec] : {};
-  for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && dist(e.x,e.y,t.x,t.y) <= st.splash) hurtEnemy(e, st.dmg);
+  for (const e of S.enemies) if (!e.dead && e.dom === 'ground' && within(e.x,e.y,t.x,t.y,st.splash)) hurtEnemy(e, st.dmg);
   S.fx.push({ kind:'boom', x:t.x, y:t.y, r:st.splash, t:0, life:.4, color:'#ff8a5c' });
-  S.fx.push({ kind:'ring', x:t.x, y:t.y, r:st.splash, t:0, life:.5, color:'#9fd6ff' }); csfx('mine');
+  S.fx.push({ kind:'ring', x:t.x, y:t.y, r:st.splash, t:0, life:.5, color:'#9fd6ff' }); csfx('mine', t.x);
   if (sp.depth) { if ((t.charges ?? 3) > 0) { t.charges = (t.charges ?? 3) - 1; t.cd = .6; } else { t.charges = 3; t.cd = st.cd * 1.5; } }
   else t.cd = st.cd;
   if (sp.chainMine) for (const m of S.structs) if (m.type === 'mine' && !seen.has(m) && m.cd <= 0 && dist(m.x,m.y,t.x,t.y) <= TILE*2) mineBlast(m, seen);
@@ -2219,19 +2281,47 @@ function renderShop() {
   $('shop').querySelectorAll('.tw').forEach(b => b.onclick = () => setBuild(b.dataset.k));
   refreshAfford();
 }
+// ---- DOM updates: only touch what changed, so a busy fight does not relayout the page every frame ----
+function setText(el, v) { v = String(v); if (el.textContent !== v) el.textContent = v; }
+function setStyle(el, k, v) { const c = el.stl || (el.stl = {}); if (c[k] !== v) { c[k] = v; el.style[k] = v; } }
+const patchTpl = document.createElement('template');
+function patchNode(a, b) {
+  for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+  for (const at of b.attributes) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+  patchKids(a, b);
+}
+function patchKids(a, b) {
+  const nb = [...b.childNodes];
+  nb.forEach((n, i) => {
+    const o = a.childNodes[i];
+    if (!o) a.appendChild(n);
+    else if (o.nodeName !== n.nodeName) a.replaceChild(n, o);
+    else if (n.nodeType === 1) patchNode(o, n);
+    else if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue;
+  });
+  while (a.childNodes.length > nb.length) a.lastChild.remove();
+}
+// Show html in el. While id stays the same the existing elements are kept and only the differences are applied,
+// so a button is not swapped out from under the pointer mid-click. Returns false if nothing changed.
+function patchHtml(el, id, html) {
+  if (el.pid === id && el.phtml === html) return false;
+  if (el.pid === id) { patchTpl.innerHTML = html; patchKids(el, patchTpl.content); } else el.innerHTML = html;
+  el.pid = id; el.phtml = html; return true;
+}
+function clearHtml(el) { el.innerHTML = ''; el.pid = el.phtml = null; }
 function refreshAfford() {
-  $('shop').querySelectorAll('.tw').forEach(b => b.querySelector('.cost').style.opacity = canPay(b.dataset.k, buildCost(b.dataset.k)) ? 1 : .4);
+  $('shop').querySelectorAll('.tw').forEach(b => { const ok = canPay(b.dataset.k, buildCost(b.dataset.k)); if (b.canPay !== ok) { b.canPay = ok; b.querySelector('.cost').style.opacity = ok ? 1 : .4; } });
   const ub = $('upBtn'); if (ub && S.sel) ub.disabled = S.sel.level >= MAX_LVL || !canPay(S.sel.type, upCost(S.sel));
   const rb = $('repBtn'); if (rb && S.sel) rb.disabled = repairCost(S.sel) === 0 || !canPay(S.sel.type, repairCost(S.sel));
 }
 
 function renderEmerg() {
   const open = emergOpen();
-  $('emerg').innerHTML = `<h3>Special Abilities${open && S.emCd > 0 ? ` · ${Math.ceil(S.emCd)}s` : ''}</h3>
+  patchHtml($('emerg'), 'emerg' + open, `<h3>Special Abilities${open && S.emCd > 0 ? ` · ${Math.ceil(S.emCd)}s` : ''}</h3>
     ${open ? '' : '<p class="empty" style="margin:0 0 8px">Unlock after you clear wave 10.</p>'}
     <div class="em">${Object.entries(EMERG).map(([id,a]) => `<button data-em="${id}" aria-label="${a.name}: ${a.desc}" ${!open || S.emCd > 0 || S.gold < emergCost(id) || S.over ? 'disabled' : ''}>
       <b>${a.name}<span class="kk">${a.key}</span></b><i>${emergCost(id)}g</i></button>`).join('')}</div>
-    ${S.ocT > 0 ? `<p class="hint" style="color:#ffd27a">Overclock: ${Math.ceil(S.ocT)}s</p>` : ''}${S.ocShieldT > 0 ? `<p class="hint" style="color:#ffd27a">Shield overcharged: ${Math.ceil(S.ocShieldT)}s</p>` : ''}`;
+    ${S.ocT > 0 ? `<p class="hint" style="color:#ffd27a">Overclock: ${Math.ceil(S.ocT)}s</p>` : ''}${S.ocShieldT > 0 ? `<p class="hint" style="color:#ffd27a">Shield overcharged: ${Math.ceil(S.ocShieldT)}s</p>` : ''}`);
   $('emerg').querySelectorAll('[data-em]').forEach(b => b.onclick = () => useEmerg(b.dataset.em));
   if (tipFor && tipFor.kind === 'em') showTip(tipFor);
 }
@@ -2300,17 +2390,17 @@ const fmtDmg = v => { v = v || 0; return v >= 1e6 ? (v/1e6).toFixed(2) + 'M' : v
 function renderInsp() {
   const t = S.sel, el = $('insp');
   if (S.selBase) {
-    el.hidden = false; el.innerHTML = baseHtml();
+    el.hidden = false; const moved = patchHtml(el, 'base', baseHtml());
     $('inspX').onclick = () => { S.selBase = false; renderInsp(); };
     const pb = $('inspPulse'); if (pb) pb.onclick = () => { firePulse(); renderInsp(); };
-    placeInsp(RC.x, RC.y, RC.r + 12);
+    if (moved) placeInsp(RC.x, RC.y, RC.r + 12);
     return;
   }
   if (S.selTree) {
     const { gx, gy } = S.selTree;
     if (tAt(gx,gy) !== T_TREE) { S.selTree = null; return renderInsp(); }
     el.hidden = false;
-    el.innerHTML = `<h3>Selected <button class="x" id="inspX" aria-label="Close">×</button></h3><div class="title"><b style="color:var(--good)">Old-growth tree</b></div>
+    clearHtml(el); el.innerHTML = `<h3>Selected <button class="x" id="inspX" aria-label="Close">×</button></h3><div class="title"><b style="color:var(--good)">Old-growth tree</b></div>
       <p class="empty" style="margin-bottom:10px">Blocks building and ground units. Clearing it opens the tile and yields ${treeScrap()} timber scrap.</p>
       <div class="row"><button class="btn primary" id="clearBtn" ${S.gold < treeCost() ? 'disabled' : ''}>Clear · ${treeCost()}g</button></div>`;
     $('inspX').onclick = () => { S.selTree = null; renderInsp(); };
@@ -2325,14 +2415,14 @@ function renderInsp() {
     };
     return;
   }
-  if (!t || t.dead) { S.sel = null; el.hidden = true; el.innerHTML = ''; return; }
+  if (!t || t.dead) { S.sel = null; el.hidden = true; clearHtml(el); return; }
   const d = TOWERS[t.type], st = tStats(t), isWall = t.type === 'wall', nx = !isWall && t.level < MAX_LVL ? tStats(t, t.level+1) : null;
   const f = (a,b,dec=0) => b!=null ? `${a.toFixed(dec)} → <span style="color:var(--good)">${b.toFixed(dec)}</span>` : a.toFixed(dec);
   const sell = Math.round(t.spent * M.refund());
   const tag = d.dom==='wall' ? '<span class="tag">Wall</span>' : d.dom==='both' ? '<span class="tag air">air+ground</span>' : `<span class="tag ${d.dom}">${d.dom}</span>`;
   el.hidden = false;
   const showDmg = !isWall || t.spec === 'spiked';
-  el.innerHTML = `<h3><span class="h3l">Selected${showDmg ? `<span class="dmgc" title="Total damage this structure has dealt this run">TOTAL DMG <b id="inspDmg">${fmtDmg(t.dmgDone)}</b></span>` : ''}</span><button class="x" id="inspX" aria-label="Close">×</button></h3>
+  const moved = patchHtml(el, [t.type, t.gx, t.gy, t.level, t.spec, t.mk].join('|'), `<h3><span class="h3l">Selected${showDmg ? `<span class="dmgc" title="Total damage this structure has dealt this run">TOTAL DMG <b id="inspDmg">${fmtDmg(t.dmgDone)}</b></span>` : ''}</span><button class="x" id="inspX" aria-label="Close">×</button></h3>
     <div class="title"><b style="color:${d.color}">${d.name}${tag}</b><span class="pips gold">${Array.from({length:MAX_LVL},(_,i)=>`<i class="${i<t.level?'on':''}"></i>`).join('')}</span></div>
     <dl>
       <dt>HP</dt><dd>${Math.min(Math.ceil(t.hp), Math.round(st.maxHp))} / ${f(st.maxHp, nx&&nx.maxHp)}</dd>
@@ -2350,9 +2440,9 @@ function renderInsp() {
       ${nx ? `<button class="btn primary" id="upBtn">Upgrade · ${upCost(t)}${unitOf(t.type)}</button>` : ''}
       <button class="btn" id="repBtn">Repair · ${repairCost(t)}${unitOf(t.type)}</button>
       <button class="btn" id="sellBtn">Sell · ${sell}${unitOf(t.type)}</button>
-    </div>`;
+    </div>`);
   $('inspX').onclick = () => { S.sel = null; renderInsp(); };
-  placeInsp(t.x, t.y);
+  if (moved) placeInsp(t.x, t.y);
   if ($('upBtn')) $('upBtn').onclick = upgradeSel; $('repBtn').onclick = repairSel;
   el.querySelectorAll('[data-spec]').forEach(b => b.onclick = () => chooseSpec(t, b.dataset.spec));
   const mb = $('mkBtn'); if (mb) mb.onclick = () => upgradeMk(t);
@@ -2404,7 +2494,9 @@ function repairSel() {
 }
 
 function renderPreview() {
-  const w = S.active ? S.wave : S.wave + 1, c = waveComp(w);
+  const w = S.active ? S.wave : S.wave + 1, pk = [S.map, w, S.active, S.sides.join()].join('|');
+  if (pk === lastPreview) return; lastPreview = pk;
+  const c = waveComp(w);
   const parts = Object.entries(c).map(([k,n]) => { const d = ENEMIES[k]; return `<span class="${d.dom==='air'?'air':''}">${n} ${d.name.toLowerCase()}${n>1?'s':''}</span>`; });
   let ev = '';
   if (S.map === 'station' && flareWave(w)) ev = ' · <b style="color:var(--brass)">Solar flare</b> expected';
@@ -2414,7 +2506,7 @@ function renderPreview() {
   $('preview').innerHTML = `${S.active ? 'Now' : 'Next'}: <b>Wave ${w}</b> from the ${S.sides.join(', ')} · ${parts.join(', ')} · HP ×${hpMult(w).toFixed(2)}${ev}`;
 }
 
-let lastKey = '', lastInsp = '', lastWall = '';
+let lastKey = '', lastInsp = '', lastWall = '', lastPreview = '';
 function renderHud() {
   const mh = maxHp(S.R.hull), smax = shieldMax(S.R.shield);
   const key = [S.wave, Math.ceil(S.hp), Math.ceil(S.shield), S.gold, S.scrap, S.tp.toFixed(1), S.active, S.over, Math.ceil(S.pulseT), mh].join('|');
@@ -2422,12 +2514,12 @@ function renderHud() {
   if (wk !== lastWall) { lastWall = wk; renderWallUp(); }
   if (key !== lastKey) {
     lastKey = key;
-    $('sWave').textContent = S.wave; $('sGold').textContent = S.gold; $('sScrap').textContent = S.scrap; $('sTP').textContent = S.tp.toFixed(1);
-    $('sHP').textContent = `${Math.ceil(S.hp)} / ${mh}` + (smax || S.shield > 0 ? ` · ${Math.ceil(S.shield)} shield` : '');
-    const hf = S.hp/mh; $('hpBar').style.width = (hf*100) + '%'; $('hpBar').style.background = hf > .5 ? 'var(--good)' : hf > .25 ? 'var(--brass)' : 'var(--danger)';
-    $('shBar').style.width = Math.min(100, S.shield / Math.max(1, smax) * 100) + '%';
-    const sb = $('startBtn'); sb.disabled = S.active || S.over; sb.textContent = S.active ? `Wave ${S.wave} in progress` : S.wave + 1 === FINAL_WAVE ? 'Start final wave' : `Start wave ${S.wave+1}`;
-    const pb = $('pulseBtn'); pb.hidden = !S.R.pulse; pb.disabled = S.pulseT > 0 || S.over; pb.textContent = S.pulseT > 0 ? `${PULSE_NAME[S.map]||'Pulse'} ${Math.ceil(S.pulseT)}s` : `${PULSE_NAME[S.map]||'Pulse'} (Q)`;
+    setText($('sWave'), S.wave); setText($('sGold'), S.gold); setText($('sScrap'), S.scrap); setText($('sTP'), S.tp.toFixed(1));
+    setText($('sHP'), `${Math.ceil(S.hp)} / ${mh}` + (smax || S.shield > 0 ? ` · ${Math.ceil(S.shield)} shield` : ''));
+    const hf = S.hp/mh; setStyle($('hpBar'), 'width', (hf*100) + '%'); setStyle($('hpBar'), 'background', hf > .5 ? 'var(--good)' : hf > .25 ? 'var(--brass)' : 'var(--danger)');
+    setStyle($('shBar'), 'width', Math.min(100, S.shield / Math.max(1, smax) * 100) + '%');
+    const sb = $('startBtn'); sb.disabled = S.active || S.over; setText(sb, S.active ? `Wave ${S.wave} in progress` : S.wave + 1 === FINAL_WAVE ? 'Start final wave' : `Start wave ${S.wave+1}`);
+    const pb = $('pulseBtn'); pb.hidden = !S.R.pulse; pb.disabled = S.pulseT > 0 || S.over; setText(pb, S.pulseT > 0 ? `${PULSE_NAME[S.map]||'Pulse'} ${Math.ceil(S.pulseT)}s` : `${PULSE_NAME[S.map]||'Pulse'} (Q)`);
     refreshAfford(); renderPreview();
   }
   if (S.sel) { const ik = (S.sel.type==='mine' ? Math.ceil(S.sel.cd) + '|' : '') + S.sel.level + '|' + (S.sel.spec||'') + (S.sel.mk||0) + '|' + Math.ceil(S.sel.hp) + '|' + repairCost(S.sel) + '|' + (S.sel.level >= MAX_LVL ? Math.floor(S[curOf(S.sel.type)]/5) : ''); if (ik !== lastInsp) { lastInsp = ik; renderInsp(); } }
@@ -2444,7 +2536,8 @@ const HINTS = {
   station:'Build only on the deck. Watch for red asteroid warnings. Gravity Wells slow air and ground units.',
   grove:'Vine Snares must be next to a tree. Tap a tree with no defense selected to clear it. Structures inside the root ring heal.',
 };
-function refreshRun(){ renderEmerg(); $('shopHint').textContent = HINTS[S.map] + ' Scrap left at the end of a run is salvaged into talent points (2,500 = 1 TP).'; $('baseLbl').textContent = MAPD(S.map).base; lastKey = ''; lastInsp = ''; renderShop(); renderInsp(); renderBaseSys(); renderHud(); }
+// Full refresh after a player action: panels are rebuilt from scratch, which also drops focus from the clicked button
+function refreshRun(){ $('emerg').pid = $('insp').pid = null; lastPreview = ''; renderEmerg(); $('shopHint').textContent = HINTS[S.map] + ' Scrap left at the end of a run is salvaged into talent points (2,500 = 1 TP).'; $('baseLbl').textContent = MAPD(S.map).base; lastKey = ''; lastInsp = ''; renderShop(); renderInsp(); renderBaseSys(); renderHud(); }
 
 
 // ================= Menu thumbnails: drawn from a real generated layout =================
