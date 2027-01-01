@@ -46,6 +46,12 @@ Autocannon, Mortar, Tesla Coil, Flak Battery, SAM Launcher, Scrap Wall, plus the
 - Per-map generative music, SFX and combat sound buses with sliders.
 - Progress saves to localStorage key `core-siege-v1` (settings in `core-siege-settings`).
 
+## Graphics
+- **Style:** bright, toy-like arcade art with rounded shapes. The 21×21 grid still drives building and pathing, but nothing is drawn as square tiles.
+- **Sprites:** every tower, specialization, wall tier, enemy, base and prop is a 3D model built by script in `art/models.py` and rendered with Blender. They are packed into one WebP atlas inside `index.html` (the `<script id="art">` line), so the game stays a single file.
+- **To change a model:** edit `art/models.py`, then run `pip install bpy pillow`, `python art/render.py out` and `python art/pack.py out`. Don't edit the atlas line by hand.
+- **Drawing:** the ground, walls and tower bases are painted into a cached picture (`scene()`) and repainted only when something is built, upgraded or cleared. Particles and smooth turning are for show and never feed back into the simulation. If a machine stays under about 35 fps, the board lowers its own resolution.
+
 ## Latest sim results (bot, 8 campaigns × 15 lives, before wave-100 finish)
 Best wave averages: Lighthouse Island ~102, Orbital Station ~94, Reactor Outpost ~85, Sacred Grove ~82. Late runs are gold-limited; Sacred Grove's wall is wave 80 (Carrier + night).
 
